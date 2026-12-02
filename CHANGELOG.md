@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.19.0](https://github.com/ItsJennyFiggy/plane-mcp/compare/v1.18.0...v1.19.0) (2026-12-02)
+
+
+### Features
+
+* **http:** harden Streamable HTTP transport for remote MCP clients (AGENT-139) ([#86](https://github.com/ItsJennyFiggy/plane-mcp/issues/86)) ([2d73ffe](https://github.com/ItsJennyFiggy/plane-mcp/commit/2d73ffe5f9b22b488ff1922218192552dc9c0665))
+
 ## [1.18.0](https://github.com/ItsJennyFiggy/plane-mcp/compare/v1.17.0...v1.18.0) (2026-08-22)
 
 
