@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,12 +21,21 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+const (
+	// maxHTTPBodyBytes bounds incoming MCP JSON-RPC payloads to 4 MiB to prevent
+	// memory exhaustion from oversized requests.
+	maxHTTPBodyBytes = 4 << 20
+	// authLogInterval limits unauthorized-attempt log lines to once per window
+	// to prevent log-volume DoS on unauthenticated traffic.
+	authLogInterval = 10 * time.Second
+)
+
 type PingArgs struct{}
 
-func createServer() (*mcp.Server, error) {
+func createServer() (*mcp.Server, *config.Config, error) {
 	cfg, err := config.Load()
 	if err != nil {
-		return nil, fmt.Errorf("config error: %w", err)
+		return nil, nil, fmt.Errorf("config error: %w", err)
 	}
 
 	planeClient := plane.NewClient(cfg)
@@ -51,12 +62,16 @@ func createServer() (*mcp.Server, error) {
 
 	tools.Register(server, planeClient, resolver, cfg)
 
-	return server, nil
+	return server, cfg, nil
 }
 
 // authorizeRequest checks the caller secret from either the Authorization
-// Bearer header or the X-Caller-Secret header, never a URL query param.
+// Bearer header or the X-Caller-Secret header using constant-time comparison,
+// never a URL query param.
 func authorizeRequest(req *http.Request, secret string) bool {
+	if secret == "" {
+		return false
+	}
 	provided := ""
 	auth := req.Header.Get("Authorization")
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
@@ -65,36 +80,118 @@ func authorizeRequest(req *http.Request, secret string) bool {
 	if provided == "" {
 		provided = req.Header.Get("X-Caller-Secret")
 	}
-	return provided != "" && provided == secret
+	if len(provided) != len(secret) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(secret)) == 1
 }
 
-// createHTTPHandler wraps the MCP Streamable HTTP handler with a caller-secret
-// check and a DNS-rebinding-safe Host header rewrite for sibling Docker
-// containers reaching this service via host.docker.internal.
-func createHTTPHandler(server *mcp.Server, secret string) http.Handler {
-	mcpHandler := mcp.NewStreamableHTTPHandler(func(req *http.Request) *mcp.Server {
-		if !authorizeRequest(req, secret) {
-			log.Printf("Unauthorized connection attempt from %s", req.RemoteAddr)
-			return nil
-		}
-		return server
-	}, nil)
+type authLogThrottler struct {
+	mu         sync.Mutex
+	interval   time.Duration
+	now        func() time.Time
+	emit       func(string)
+	lastLogged time.Time
+	suppressed int
+}
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Bypass DNS rebinding check for Docker containers by rewriting the Host header.
-		// We extract the hostname to perform an exact comparison to prevent subdomain bypasses.
-		host := r.Host
-		port := ""
-		if idx := strings.LastIndex(r.Host, ":"); idx != -1 {
-			if !strings.HasSuffix(r.Host, "]") { // Avoid matching bracketed IPv6 address without port
-				host = r.Host[:idx]
-				port = r.Host[idx:]
-			}
+func newAuthLogThrottler(interval time.Duration, now func() time.Time, emit func(string)) *authLogThrottler {
+	return &authLogThrottler{
+		interval: interval,
+		now:      now,
+		emit:     emit,
+	}
+}
+
+func (t *authLogThrottler) LogUnauthorized(remoteAddr string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := t.now()
+	if !t.lastLogged.IsZero() && now.Sub(t.lastLogged) < t.interval {
+		t.suppressed++
+		return
+	}
+
+	msg := fmt.Sprintf("Unauthorized connection attempt from %s", remoteAddr)
+	if t.suppressed > 0 {
+		msg = fmt.Sprintf("%s (suppressed %d prior attempts)", msg, t.suppressed)
+		t.suppressed = 0
+	}
+	t.lastLogged = now
+	t.emit(msg)
+}
+
+func extractHostAndPort(hostHeader string) (string, string) {
+	host := hostHeader
+	port := ""
+	if idx := strings.LastIndex(hostHeader, ":"); idx != -1 {
+		if !strings.HasSuffix(hostHeader, "]") { // Avoid splitting bracketed IPv6 without port
+			host = hostHeader[:idx]
+			port = hostHeader[idx:]
 		}
-		if host == "host.docker.internal" {
+	}
+	return strings.ToLower(strings.TrimSpace(host)), port
+}
+
+// createHTTPHandler wraps the stateless MCP Streamable HTTP handler with:
+//   - an unauthenticated /healthz readiness endpoint,
+//   - a DNS-rebinding-safe Host allowlist rewrite (host.docker.internal + MCP_ALLOWED_HOSTS),
+//   - constant-time caller-secret HTTP middleware returning 401 + WWW-Authenticate, and
+//   - a 4 MiB request body cap via http.MaxBytesHandler.
+func createHTTPHandler(server *mcp.Server, secret string, allowedHosts []string) http.Handler {
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(req *http.Request) *mcp.Server {
+		return server
+	}, &mcp.StreamableHTTPOptions{
+		Stateless: true,
+	})
+
+	allowedSet := make(map[string]struct{}, len(allowedHosts)+1)
+	allowedSet["host.docker.internal"] = struct{}{}
+	for _, h := range allowedHosts {
+		if trimmed := strings.ToLower(strings.TrimSpace(h)); trimmed != "" {
+			allowedSet[trimmed] = struct{}{}
+		}
+	}
+
+	throttler := newAuthLogThrottler(authLogInterval, time.Now, func(msg string) {
+		log.Print(msg)
+	})
+
+	protected := http.MaxBytesHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeRequest(r, secret) {
+			throttler.LogUnauthorized(r.RemoteAddr)
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		if r.ContentLength > maxHTTPBodyBytes {
+			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+			return
+		}
+
+		// Normalize explicitly allowlisted Hosts to localhost so go-sdk's loopback
+		// DNS-rebinding check accepts Docker/LAN/tunnel ingress while still rejecting
+		// arbitrary or spoofed Host headers with 403 Forbidden.
+		host, port := extractHostAndPort(r.Host)
+		if _, ok := allowedSet[host]; ok {
 			r.Host = "localhost" + port
 		}
+
 		mcpHandler.ServeHTTP(w, r)
+	}), maxHTTPBodyBytes)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte("ok\n"))
+			}
+			return
+		}
+		protected.ServeHTTP(w, r)
 	})
 }
 
@@ -111,7 +208,7 @@ func main() {
 		port = os.Getenv("PORT")
 	}
 
-	server, err := createServer()
+	server, cfg, err := createServer()
 	if err != nil {
 		log.Fatalf("Server startup failed: %v", err)
 	}
@@ -120,18 +217,21 @@ func main() {
 	defer stop()
 
 	if port != "" {
-		secret := os.Getenv("MCP_CALLER_SECRET")
-		if secret == "" {
+		if cfg.MCPCallerSecret == "" {
 			log.Fatal("MCP_CALLER_SECRET must be set to run the Streamable HTTP transport")
 		}
 
-		handler := createHTTPHandler(server, secret)
+		handler := createHTTPHandler(server, cfg.MCPCallerSecret, cfg.MCPAllowedHosts)
 		httpServer := &http.Server{
-			Addr:         hostFlag + ":" + port,
-			Handler:      handler,
-			ReadTimeout:  15 * time.Second,
-			WriteTimeout: 15 * time.Second,
-			IdleTimeout:  120 * time.Second,
+			Addr:              hostFlag + ":" + port,
+			Handler:           handler,
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			// WriteTimeout must remain 0 so long-lived Streamable HTTP SSE streams
+			// and bounded downstream 429 retry chains (up to ~20s) are not severed.
+			WriteTimeout:   0,
+			IdleTimeout:    120 * time.Second,
+			MaxHeaderBytes: 16 << 10,
 		}
 
 		go func() {
