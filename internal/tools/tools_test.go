@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ItsJennyFiggy/plane-mcp/internal/config"
 	"github.com/ItsJennyFiggy/plane-mcp/internal/plane"
@@ -10117,5 +10120,96 @@ func TestProvisionStandardLabels_ReRunNoOp(t *testing.T) {
 	text := result.Content[0].(*mcp.TextContent).Text
 	if !strings.Contains(text, "Skipped") {
 		t.Errorf("expected output to mention 'Skipped', got: %s", text)
+	}
+}
+
+func TestKnownToolNames_MatchesRegisteredFullProfile(t *testing.T) {
+	// Arrange
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
+	cfg := &config.Config{PlaneMCPProfile: "full"}
+	registerWithDeps(server, &mockClient{}, &mockResolver{}, &mockFormatter{}, cfg)
+
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	go func() {
+		_ = server.Run(ctx, serverTransport)
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("failed to connect: %v", err)
+	}
+	defer session.Close()
+
+	// Act
+	toolsResult, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("failed to list tools: %v", err)
+	}
+
+	var registered []string
+	for _, tool := range toolsResult.Tools {
+		registered = append(registered, tool.Name)
+	}
+	slices.Sort(registered)
+
+	known := KnownToolNames()
+
+	// Assert
+	if !slices.IsSorted(known) {
+		t.Errorf("KnownToolNames() should be sorted, got %v", known)
+	}
+	if !slices.Equal(known, registered) {
+		t.Errorf("KnownToolNames() mismatch:\n  known:      %v\n  registered: %v", known, registered)
+	}
+}
+
+func TestValidateToolAllowlist_WarnsOnUnknownTool(t *testing.T) {
+	// Arrange
+	cfg := &config.Config{
+		PlaneMCPProfile: "full",
+		PlaneMCPTools:   []string{"list_projects", "nonexistent_tool", "typo_tool"},
+	}
+	var warnings []string
+	logf := func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	}
+
+	// Act
+	ValidateToolAllowlist(cfg, logf)
+
+	// Assert
+	if len(warnings) != 1 {
+		t.Fatalf("expected 1 warning message, got %d: %v", len(warnings), warnings)
+	}
+	if !strings.Contains(warnings[0], "nonexistent_tool") || !strings.Contains(warnings[0], "typo_tool") {
+		t.Errorf("expected warning to list unknown tools, got %q", warnings[0])
+	}
+	if strings.Contains(warnings[0], "list_projects") {
+		t.Errorf("did not expect valid tool in warning, got %q", warnings[0])
+	}
+}
+
+func TestValidateToolAllowlist_NoWarningWhenValidOrEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tools []string
+	}{
+		{name: "empty allowlist", tools: nil},
+		{name: "all valid tools", tools: []string{"list_projects", "get_work_item"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{PlaneMCPProfile: "full", PlaneMCPTools: tc.tools}
+			called := false
+			ValidateToolAllowlist(cfg, func(format string, args ...any) {
+				called = true
+			})
+			if called {
+				t.Errorf("did not expect warning for %s", tc.name)
+			}
+		})
 	}
 }

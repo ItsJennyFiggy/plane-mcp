@@ -15,6 +15,24 @@ type Config struct {
 	CFAccessClientID     string
 	CFAccessClientSecret string
 	MCPCallerSecret      string
+	MCPAllowedHosts      []string
+}
+
+func parseCSV(raw string, normalize func(string) string) []string {
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		trimmed := strings.TrimSpace(part)
+		if normalize != nil {
+			trimmed = normalize(trimmed)
+		}
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func Load() (*Config, error) {
@@ -42,17 +60,8 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("PLANE_MCP_PROFILE must be one of 'worker', 'planner', 'reviewer', or 'full', got '%s'", profile)
 	}
 
-	var tools []string
-	toolsEnv := os.Getenv("PLANE_MCP_TOOLS")
-	if toolsEnv != "" {
-		parts := strings.Split(toolsEnv, ",")
-		for _, part := range parts {
-			trimmed := strings.TrimSpace(part)
-			if trimmed != "" {
-				tools = append(tools, trimmed)
-			}
-		}
-	}
+	tools := parseCSV(os.Getenv("PLANE_MCP_TOOLS"), nil)
+	allowedHosts := parseCSV(os.Getenv("MCP_ALLOWED_HOSTS"), strings.ToLower)
 
 	return &Config{
 		PlaneAPIKey:          apiKey,
@@ -63,5 +72,6 @@ func Load() (*Config, error) {
 		CFAccessClientID:     os.Getenv("CF_ACCESS_CLIENT_ID"),
 		CFAccessClientSecret: os.Getenv("CF_ACCESS_CLIENT_SECRET"),
 		MCPCallerSecret:      os.Getenv("MCP_CALLER_SECRET"),
+		MCPAllowedHosts:      allowedHosts,
 	}, nil
 }

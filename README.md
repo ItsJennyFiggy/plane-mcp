@@ -145,7 +145,13 @@ Then point an MCP client at it over HTTP:
 }
 ```
 
-*Note: `X-Caller-Secret` works the same as the `Authorization: Bearer` header. If `--port`/`PORT` is set without `MCP_CALLER_SECRET`, the server refuses to start rather than serve unauthenticated.*
+*Note: `X-Caller-Secret` works the same as the `Authorization: Bearer` header. If `--port`/`PORT` is set without `MCP_CALLER_SECRET`, the server refuses to start rather than serve unauthenticated. Missing or invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Bearer` (and unauthorized attempt logs are rate-limited to once per 10 seconds).*
+
+**HTTP transport behavior & TLS requirement:**
+- **TLS proxy required for non-loopback binds:** `--host 127.0.0.1` is the safe default. When binding `--host 0.0.0.0` (e.g., Docker or LAN access), `MCP_CALLER_SECRET` travels in plaintext over HTTP — always front non-loopback deployments with a TLS-terminating reverse proxy or private encrypted tunnel (such as a Cloudflare Tunnel / Gateway route).
+- **Stateless Streamable HTTP & timeouts:** HTTP mode runs statelessly (`Stateless: true`) so container restarts never invalidate client sessions. `WriteTimeout` is disabled (`0`) to avoid cutting off long-lived SSE streams or bounded `429` retry chains.
+- **Limits & healthcheck:** Request headers are capped at 16 KiB and request bodies at 4 MiB (`413` on oversized `Content-Length`). `GET /healthz` returns `200 ok` without authentication for container/load-balancer readiness checks.
+- **Host allowlist (`MCP_ALLOWED_HOSTS`):** `host.docker.internal` and localhost/loopback hosts are accepted automatically. Set `MCP_ALLOWED_HOSTS` to a comma-separated list of additional exact hostnames or IPs (e.g. `192.168.86.32,plane-mcp`) when proxying through loopback or private IPs.
 
 ## Configuration
 
@@ -163,6 +169,7 @@ Most configuration is supplied via environment variables; transport is also cont
 | `PORT` | `--port` | | — | Port to run the Streamable HTTP server on. If omitted, the server runs on stdio transport instead. |
 | — | `--host` | | `127.0.0.1` | Host/IP to bind the HTTP server to. Use `0.0.0.0` to allow connections from Docker containers via `host.docker.internal`. |
 | `MCP_CALLER_SECRET` | | ✅ (HTTP mode only) | — | Shared secret callers must present via `Authorization: Bearer <secret>` or `X-Caller-Secret` when running in HTTP mode. The server fails to start in HTTP mode if this is unset. Not used/required in stdio mode. |
+| `MCP_ALLOWED_HOSTS` | | | — | Comma-separated allowlist of additional `Host` header hostnames/IPs accepted in HTTP mode alongside `localhost` and `host.docker.internal` (e.g. `192.168.86.32,plane-mcp`). |
 
 ## Downstream rate-limit retries
 

@@ -145,3 +145,28 @@ func TestLoad_CFAccess(t *testing.T) {
 		t.Errorf("expected CFAccessClientSecret 'cf-secret', got '%s'", cfg.CFAccessClientSecret)
 	}
 }
+
+func TestLoad_MCPHTTPConfig(t *testing.T) {
+	// Arrange
+	os.Clearenv()
+	os.Setenv("PLANE_API_KEY", "key")
+	os.Setenv("PLANE_BASE_URL", "url")
+	os.Setenv("PLANE_WORKSPACE_SLUG", "workspace")
+	os.Setenv("MCP_CALLER_SECRET", "caller-secret")
+	os.Setenv("MCP_ALLOWED_HOSTS", " 192.168.86.32 , PLANE-MCP , , ")
+
+	// Act
+	cfg, err := Load()
+
+	// Assert
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if cfg.MCPCallerSecret != "caller-secret" {
+		t.Errorf("expected MCPCallerSecret 'caller-secret', got %q", cfg.MCPCallerSecret)
+	}
+	expectedHosts := []string{"192.168.86.32", "plane-mcp"}
+	if !reflect.DeepEqual(cfg.MCPAllowedHosts, expectedHosts) {
+		t.Errorf("expected MCPAllowedHosts %v, got %v", expectedHosts, cfg.MCPAllowedHosts)
+	}
+}

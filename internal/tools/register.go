@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"log"
+
 	"github.com/ItsJennyFiggy/plane-mcp/internal/config"
 	"github.com/ItsJennyFiggy/plane-mcp/internal/plane"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -15,6 +17,7 @@ func Register(server *mcp.Server, client *plane.Client, resolver *plane.Resolver
 	var _ planeClient = client
 	var _ planeResolver = resolver
 
+	ValidateToolAllowlist(cfg, log.Printf)
 	f := &resolverFormatter{resolver: resolver}
 	registerWithDeps(server, client, resolver, f, cfg)
 }

@@ -118,6 +118,77 @@ func parseIdentifier(id string) (string, int, error) {
 	return projPart, seqID, nil
 }
 
+var knownToolNames = []string{
+	"accept_intake_work_item",
+	"add_comment",
+	"add_label_to_work_item",
+	"assign_work_item",
+	"clear_parent",
+	"create_intake_work_item",
+	"create_project_label",
+	"create_task",
+	"decline_intake_work_item",
+	"delete_project_label",
+	"find_my_work",
+	"get_intake_work_item",
+	"get_last_comment",
+	"get_work_item",
+	"list_children",
+	"list_comments",
+	"list_intake_work_items",
+	"list_modules",
+	"list_project_labels",
+	"list_projects",
+	"list_relations",
+	"list_states",
+	"list_work_items",
+	"mark_intake_duplicate",
+	"move_work_item",
+	"provision_standard_labels",
+	"remove_label_from_work_item",
+	"remove_relation",
+	"report_progress",
+	"search_work_items",
+	"set_module",
+	"set_parent",
+	"set_relation",
+	"snooze_intake_work_item",
+	"submit_for_review",
+	"update_intake_work_item",
+	"update_project_label",
+	"update_work_item",
+}
+
+// KnownToolNames returns a sorted copy of all Plane tool names registered by Register.
+func KnownToolNames() []string {
+	out := make([]string, len(knownToolNames))
+	copy(out, knownToolNames)
+	return out
+}
+
+// ValidateToolAllowlist logs a warning if PLANE_MCP_TOOLS contains unknown tool names.
+// Validation is intentionally fail-open so typos surface in logs without blocking startup.
+func ValidateToolAllowlist(cfg *config.Config, logf func(string, ...any)) {
+	if cfg == nil || len(cfg.PlaneMCPTools) == 0 || logf == nil {
+		return
+	}
+	known := make(map[string]struct{}, len(knownToolNames)+1)
+	for _, name := range knownToolNames {
+		known[name] = struct{}{}
+	}
+	known["ping"] = struct{}{}
+
+	var unknown []string
+	for _, tool := range cfg.PlaneMCPTools {
+		if _, ok := known[tool]; !ok {
+			unknown = append(unknown, tool)
+		}
+	}
+	if len(unknown) > 0 {
+		logf("WARNING: PLANE_MCP_TOOLS contains unknown tool name(s): %s", strings.Join(unknown, ", "))
+	}
+}
+
 // shouldRegister returns whether a tool with the given name should be registered,
 // given the configured profile and explicit tool allowlist.
 //
