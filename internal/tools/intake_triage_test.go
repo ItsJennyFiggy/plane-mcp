@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ItsJennyFiggy/plane-mcp/internal/config"
 	"github.com/ItsJennyFiggy/plane-mcp/internal/plane"
@@ -368,8 +369,12 @@ func TestSnoozeIntakeWorkItem(t *testing.T) {
 	t.Run("success normalizes deadline to UTC and verifies storage", func(t *testing.T) {
 		var patchedBody map[string]any
 		var formatted []plane.IntakeWorkItem
+		// Deadline is relative to now: the handler rejects past timestamps, so a
+		// hardcoded date turns this test into a time bomb.
+		deadline := time.Now().UTC().Add(72 * time.Hour).Truncate(time.Second)
+		expected := deadline.Format(time.RFC3339)
 		snoozed := newIntakeTriageRecord(plane.IntakeStatusSnoozed)
-		snoozed.SnoozedTill = strPtr("2026-08-29T18:42:39Z")
+		snoozed.SnoozedTill = strPtr(expected)
 		client := &mockClient{
 			listIntakeWorkItemsFn: baseIntakeListFn(record),
 			transitionIntakeItemFn: func(ctx context.Context, projectID, issueID string, body map[string]any) (*plane.IntakeWorkItem, error) {
@@ -382,14 +387,15 @@ func TestSnoozeIntakeWorkItem(t *testing.T) {
 			getWorkItemByIdentifierFn: visibleTargetFn(),
 		}
 
-		result, err := snoozeIntakeWorkItem(context.Background(), SnoozeIntakeWorkItemArgs{Identifier: "ASBX-10", SnoozedTill: "2026-08-29T20:42:39+02:00"}, client, resolver, newIntakeTriageFormatter(&formatted))
+		offsetInput := deadline.In(time.FixedZone("CEST", 2*60*60)).Format(time.RFC3339)
+		result, err := snoozeIntakeWorkItem(context.Background(), SnoozeIntakeWorkItemArgs{Identifier: "ASBX-10", SnoozedTill: offsetInput}, client, resolver, newIntakeTriageFormatter(&formatted))
 		if err != nil || result.IsError {
 			t.Fatalf("snooze failed: %v %+v", err, result)
 		}
-		if patchedBody["status"] != plane.IntakeStatusSnoozed || patchedBody["snoozed_till"] != "2026-08-29T18:42:39Z" {
+		if patchedBody["status"] != plane.IntakeStatusSnoozed || patchedBody["snoozed_till"] != expected {
 			t.Fatalf("unexpected snooze body: %+v", patchedBody)
 		}
-		if len(formatted) != 1 || formatted[0].SnoozedTill == nil || *formatted[0].SnoozedTill != "2026-08-29T18:42:39Z" {
+		if len(formatted) != 1 || formatted[0].SnoozedTill == nil || *formatted[0].SnoozedTill != expected {
 			t.Fatalf("expected verified snoozed_till in output, got %+v", formatted)
 		}
 	})
