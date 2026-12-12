@@ -5,6 +5,12 @@ on:
     branches:
       - main
 
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+  issues: write
+
 # Distributed by template-sync-orchestrator from template-base. Do not edit
 # in consumer repos — changes will be overwritten by the sync.
 #   RELEASE_TYPE     (repo Actions var, set via Terraform) — empty/unset = job skipped
