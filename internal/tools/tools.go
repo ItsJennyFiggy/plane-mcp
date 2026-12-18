@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ItsJennyFiggy/plane-mcp/internal/config"
 	"github.com/ItsJennyFiggy/plane-mcp/internal/plane"
@@ -2396,14 +2397,19 @@ func listProjects(ctx context.Context, client planeClient) (*mcp.CallToolResult,
 // clean error instead of a raw 400 from the serializer.
 var forbiddenProjectCharsRegex = regexp.MustCompile(`[&+,:;$^}{*=?@#|'<>.()%!-]`)
 
-// validateProjectField checks a project name or identifier for presence and
-// Plane's forbidden-character pattern.
-func validateProjectField(field, value string) error {
+// validateProjectField checks a project name or identifier for presence,
+// Plane's forbidden-character pattern, and Plane's max_length constraint
+// (name: 255, identifier: 12 — db/models/project.py). Length is measured in
+// runes to match Python's len() semantics.
+func validateProjectField(field, value string, maxLen int) error {
 	if strings.TrimSpace(value) == "" {
 		return fmt.Errorf("%s is required", field)
 	}
 	if forbiddenProjectCharsRegex.MatchString(value) {
 		return fmt.Errorf("%s %q contains forbidden characters ( & + , : ; $ ^ } { * = ? @ # | ' < > . ( ) %% ! - )", field, value)
+	}
+	if n := utf8.RuneCountInString(value); n > maxLen {
+		return fmt.Errorf("%s must be at most %d characters (got %d)", field, maxLen, n)
 	}
 	return nil
 }
@@ -2425,10 +2431,10 @@ func memberLabel(m *plane.Member) string {
 
 // createProject implements the create_project tool logic.
 func createProject(ctx context.Context, args CreateProjectArgs, client planeClient, resolver planeResolver) (*mcp.CallToolResult, error) {
-	if err := validateProjectField("name", args.Name); err != nil {
+	if err := validateProjectField("name", args.Name, 255); err != nil {
 		return toolError(err.Error()), nil
 	}
-	if err := validateProjectField("identifier", args.Identifier); err != nil {
+	if err := validateProjectField("identifier", args.Identifier, 12); err != nil {
 		return toolError(err.Error()), nil
 	}
 	if args.Network != nil && *args.Network != 0 && *args.Network != 2 {
@@ -2436,7 +2442,11 @@ func createProject(ctx context.Context, args CreateProjectArgs, client planeClie
 	}
 
 	// Reject duplicates client-side for a clean error; Plane also enforces
-	// per-workspace uniqueness of name and identifier.
+	// per-workspace uniqueness of name and identifier. EqualFold is deliberate:
+	// Plane validates uniqueness case-sensitively but uppercases identifiers on
+	// save (db/models/project.py), so a case-variant identifier would otherwise
+	// reach the database unique constraint and fail with a 500. For names the
+	// check is stricter than Plane's (fail-safe direction).
 	existing, err := client.ListProjects(ctx)
 	if err != nil {
 		return toolError(fmt.Sprintf("failed to list existing projects: %v", err)), nil
@@ -3623,7 +3633,7 @@ func registerWithDeps(server *mcp.Server, client planeClient, resolver planeReso
 	if shouldRegister("create_project", fullOnly, cfg) {
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "create_project",
-			Description: "Create a new project in the workspace. Requires name and identifier (shorthand, e.g. 'PB'); both must be unique per workspace and cannot contain special characters (& + , : ; $ ^ } { * = ? @ # | ' < > . ( ) % ! -). Optional description, network (0=secret, 2=public), emoji, and project_lead (resolved by name, email, or ID). The caller automatically becomes project admin and Plane creates the default states. Verified by re-resolving the project after creation.",
+			Description: "Create a new project in the workspace. Requires the API key owner to hold workspace admin or member role. Requires name (max 255 chars) and identifier (shorthand, max 12 chars, e.g. 'PB'); both must be unique per workspace and cannot contain special characters (& + , : ; $ ^ } { * = ? @ # | ' < > . ( ) % ! -). Optional description, network (0=secret, 2=public), emoji, and project_lead (resolved by name, email, or ID). The caller automatically becomes project admin and Plane creates the default states. Verified by re-resolving the project after creation.",
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: &falsePtr, IdempotentHint: false, OpenWorldHint: &falseOW},
 		}, func(ctx context.Context, req *mcp.CallToolRequest, args CreateProjectArgs) (*mcp.CallToolResult, any, error) {
 			result, err := createProject(ctx, args, client, resolver)
@@ -3645,8 +3655,8 @@ func registerWithDeps(server *mcp.Server, client planeClient, resolver planeReso
 	if shouldRegister("add_project_members", fullOnly, cfg) {
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "add_project_members",
-			Description: "Add workspace members to a project or change their project role (upsert: existing memberships are updated, deactivated ones reactivated). Members are resolved by name, display name, email, or ID; roles are admin|member|guest (or 20|15|5). Plane enforces role mirroring: workspace admins can only join as project admins and workspace guests only as guests. Requires project admin. Notifies added members by email via Plane. Verified by re-listing memberships after the write.",
-			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: &falsePtr, IdempotentHint: true, OpenWorldHint: &falseOW},
+			Description: "Add workspace members to a project or change their project role (upsert: existing memberships are updated, deactivated ones reactivated). Members are resolved by name, display name, email, or ID; roles are admin|member|guest (or 20|15|5). Plane enforces role mirroring: workspace admins can only join as project admins and workspace guests only as guests. Requires project admin. Notifies added members by email via Plane — re-running re-sends those emails, so retries are not side-effect free. Verified by re-listing memberships after the write.",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: &falsePtr, IdempotentHint: false, OpenWorldHint: &falseOW},
 		}, func(ctx context.Context, req *mcp.CallToolRequest, args AddProjectMembersArgs) (*mcp.CallToolResult, any, error) {
 			result, err := addProjectMembers(ctx, args, client, resolver)
 			return result, nil, err

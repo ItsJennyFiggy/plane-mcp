@@ -10288,6 +10288,8 @@ func TestCreateProject_ValidationErrors(t *testing.T) {
 		{name: "missing identifier", args: CreateProjectArgs{Name: "Practice Bench"}, want: "identifier is required"},
 		{name: "forbidden char in name", args: CreateProjectArgs{Name: "Bench (v2)", Identifier: "PB"}, want: "forbidden characters"},
 		{name: "forbidden char in identifier", args: CreateProjectArgs{Name: "Bench", Identifier: "P.B"}, want: "forbidden characters"},
+		{name: "identifier too long", args: CreateProjectArgs{Name: "Bench", Identifier: "ABCDEFGHIJKLM"}, want: "at most 12 characters"},
+		{name: "name too long", args: CreateProjectArgs{Name: strings.Repeat("a", 256), Identifier: "PB"}, want: "at most 255 characters"},
 		{name: "invalid network", args: CreateProjectArgs{Name: "Bench", Identifier: "PB", Network: intPtr(1)}, want: "invalid network"},
 	}
 	for _, tc := range cases {
@@ -11003,5 +11005,85 @@ func TestProjectAdminTools_FullProfileOnly(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestListProjectMembers_BareUUIDResolverFailureFallsBackToMemberID covers the
+// fallback where Plane returns a bare member UUID (the primary list shape) and
+// the workspace member cache cannot resolve it: the raw member id is shown.
+func TestListProjectMembers_BareUUIDResolverFailureFallsBackToMemberID(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	client := &mockClient{
+		listProjectMembersFn: func(ctx context.Context, projectID string) ([]plane.ProjectMember, error) {
+			return []plane.ProjectMember{
+				{ID: "pm-1", Role: 15, Member: plane.Expandable[plane.Member]{ID: "u-gone"}},
+			}, nil
+		},
+	}
+	resolver := &mockResolver{
+		resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+			return &plane.Project{ID: "p1", Name: "Bench", Identifier: "PB"}, nil
+		},
+		resolveMemberFn: func(ctx context.Context, input string) (*plane.Member, error) {
+			return nil, errors.New("member not found")
+		},
+	}
+
+	// Act
+	result, err := listProjectMembers(ctx, ListProjectMembersArgs{Project: "PB"}, client, resolver)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("unexpected Go error: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("expected success, got %s", projectAdminResultText(t, result))
+	}
+	text := projectAdminResultText(t, result)
+	if !strings.Contains(text, "u-gone") {
+		t.Errorf("expected output to fall back to member id u-gone, got %q", text)
+	}
+	if !strings.Contains(text, "member (15)") {
+		t.Errorf("expected role in output, got %q", text)
+	}
+}
+
+// TestAddProjectMembers_ResolveProjectError covers the project-resolution
+// error path and proves no write is attempted when resolution fails.
+func TestAddProjectMembers_ResolveProjectError(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	called := false
+	client := &mockClient{
+		addProjectMembersFn: func(ctx context.Context, projectID string, members []plane.ProjectMemberInput) error {
+			called = true
+			return nil
+		},
+	}
+	resolver := &mockResolver{
+		resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+			return nil, errors.New("project not found")
+		},
+	}
+
+	// Act
+	result, err := addProjectMembers(ctx, AddProjectMembersArgs{
+		Project: "NOPE",
+		Members: []AddProjectMemberInput{{Member: "jenny@example.com", Role: "admin"}},
+	}, client, resolver)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("unexpected Go error: %v", err)
+	}
+	if !result.IsError {
+		t.Fatal("expected IsError=true")
+	}
+	if !strings.Contains(projectAdminResultText(t, result), "failed to resolve project") {
+		t.Errorf("expected resolve error message, got %q", projectAdminResultText(t, result))
+	}
+	if called {
+		t.Error("add must not be called when project resolution fails")
 	}
 }

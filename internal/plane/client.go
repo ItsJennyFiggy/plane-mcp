@@ -101,8 +101,10 @@ type Project struct {
 }
 
 // ProjectMember model represents a workspace member's membership in a project.
-// The member field is expanded by Plane's list serializer but may arrive as a
-// bare UUID in other responses.
+// Plane's members list endpoint (ProjectMemberRoleSerializer) renders member as
+// a bare UUID; expanded member objects arrive from the admin serializer paths.
+// Both shapes are handled via Expandable, and tool handlers fall back to the
+// workspace member cache when only a UUID is present.
 type ProjectMember struct {
 	ID     string             `json:"id"`
 	Member Expandable[Member] `json:"member"`
