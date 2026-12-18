@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ItsJennyFiggy/plane-mcp/internal/config"
 	"github.com/ItsJennyFiggy/plane-mcp/internal/plane"
@@ -30,6 +31,9 @@ import (
 // planeClient abstracts all Plane API calls made by the tool handlers.
 type planeClient interface {
 	ListProjects(ctx context.Context) ([]plane.Project, error)
+	CreateProject(ctx context.Context, params plane.CreateProjectParams) (*plane.Project, error)
+	ListProjectMembers(ctx context.Context, projectID string) ([]plane.ProjectMember, error)
+	AddProjectMembers(ctx context.Context, projectID string, members []plane.ProjectMemberInput) error
 	GetWorkItemByIdentifier(ctx context.Context, projectIdentifier string, sequenceID int) (*plane.WorkItem, error)
 	ListIntakeWorkItems(ctx context.Context, projectID string) ([]plane.IntakeWorkItem, error)
 	GetIntakeWorkItem(ctx context.Context, projectID, issueID string) (*plane.IntakeWorkItem, error)
@@ -122,9 +126,11 @@ var knownToolNames = []string{
 	"accept_intake_work_item",
 	"add_comment",
 	"add_label_to_work_item",
+	"add_project_members",
 	"assign_work_item",
 	"clear_parent",
 	"create_intake_work_item",
+	"create_project",
 	"create_project_label",
 	"create_task",
 	"decline_intake_work_item",
@@ -138,6 +144,7 @@ var knownToolNames = []string{
 	"list_intake_work_items",
 	"list_modules",
 	"list_project_labels",
+	"list_project_members",
 	"list_projects",
 	"list_relations",
 	"list_states",
@@ -745,6 +752,35 @@ type DeleteProjectLabelArgs struct {
 type ProvisionStandardLabelsArgs struct {
 	Project string `json:"project"`
 	DryRun  bool   `json:"dry_run"`
+}
+
+// CreateProjectArgs are the arguments for the create_project tool.
+type CreateProjectArgs struct {
+	Name        string `json:"name"`
+	Identifier  string `json:"identifier"`
+	Description string `json:"description,omitempty"`
+	Network     *int   `json:"network,omitempty"`
+	Emoji       string `json:"emoji,omitempty"`
+	ProjectLead string `json:"project_lead,omitempty"`
+}
+
+// ListProjectMembersArgs are the arguments for the list_project_members tool.
+type ListProjectMembersArgs struct {
+	Project string `json:"project"`
+}
+
+// AddProjectMemberInput is a single member entry for the add_project_members
+// tool: a workspace member (name, display name, email, or UUID) and the
+// project role to grant (admin|member|guest or 20|15|5).
+type AddProjectMemberInput struct {
+	Member string `json:"member"`
+	Role   string `json:"role"`
+}
+
+// AddProjectMembersArgs are the arguments for the add_project_members tool.
+type AddProjectMembersArgs struct {
+	Project string                  `json:"project"`
+	Members []AddProjectMemberInput `json:"members"`
 }
 
 // commentOut is the YAML-serializable representation of a single comment,
@@ -2355,6 +2391,223 @@ func listProjects(ctx context.Context, client planeClient) (*mcp.CallToolResult,
 	return toolText(b.String()), nil
 }
 
+// forbiddenProjectCharsRegex mirrors Plane's FORBIDDEN_IDENTIFIER_CHARS_PATTERN
+// (`^.*[&+,:;$^}{*=?@#|'<>.()%!-].*$`): project names and identifiers may not
+// contain any of these characters. Validating client-side gives callers a
+// clean error instead of a raw 400 from the serializer.
+var forbiddenProjectCharsRegex = regexp.MustCompile(`[&+,:;$^}{*=?@#|'<>.()%!-]`)
+
+// validateProjectField checks a project name or identifier for presence,
+// Plane's forbidden-character pattern, and Plane's max_length constraint
+// (name: 255, identifier: 12 — db/models/project.py). Length is measured in
+// runes to match Python's len() semantics.
+func validateProjectField(field, value string, maxLen int) error {
+	if strings.TrimSpace(value) == "" {
+		return fmt.Errorf("%s is required", field)
+	}
+	if forbiddenProjectCharsRegex.MatchString(value) {
+		return fmt.Errorf("%s %q contains forbidden characters ( & + , : ; $ ^ } { * = ? @ # | ' < > . ( ) %% ! - )", field, value)
+	}
+	if n := utf8.RuneCountInString(value); n > maxLen {
+		return fmt.Errorf("%s must be at most %d characters (got %d)", field, maxLen, n)
+	}
+	return nil
+}
+
+// memberLabel returns the best human-readable label for a member, applying
+// the priority: DisplayName → FirstName+LastName → Email.
+func memberLabel(m *plane.Member) string {
+	if m == nil {
+		return ""
+	}
+	if m.DisplayName != "" {
+		return m.DisplayName
+	}
+	if full := strings.TrimSpace(m.FirstName + " " + m.LastName); full != "" {
+		return full
+	}
+	return m.Email
+}
+
+// createProject implements the create_project tool logic.
+func createProject(ctx context.Context, args CreateProjectArgs, client planeClient, resolver planeResolver) (*mcp.CallToolResult, error) {
+	if err := validateProjectField("name", args.Name, 255); err != nil {
+		return toolError(err.Error()), nil
+	}
+	if err := validateProjectField("identifier", args.Identifier, 12); err != nil {
+		return toolError(err.Error()), nil
+	}
+	if args.Network != nil && *args.Network != 0 && *args.Network != 2 {
+		return toolError(fmt.Sprintf("invalid network %d: must be 0 (secret) or 2 (public)", *args.Network)), nil
+	}
+
+	// Reject duplicates client-side for a clean error; Plane also enforces
+	// per-workspace uniqueness of name and identifier. EqualFold is deliberate:
+	// Plane validates uniqueness case-sensitively but uppercases identifiers on
+	// save (db/models/project.py), so a case-variant identifier would otherwise
+	// reach the database unique constraint and fail with a 500. For names the
+	// check is stricter than Plane's (fail-safe direction).
+	existing, err := client.ListProjects(ctx)
+	if err != nil {
+		return toolError(fmt.Sprintf("failed to list existing projects: %v", err)), nil
+	}
+	for _, p := range existing {
+		if strings.EqualFold(p.Identifier, args.Identifier) {
+			return toolError(fmt.Sprintf("a project with identifier %q already exists", args.Identifier)), nil
+		}
+		if strings.EqualFold(p.Name, args.Name) {
+			return toolError(fmt.Sprintf("a project named %q already exists", args.Name)), nil
+		}
+	}
+
+	params := plane.CreateProjectParams{
+		Name:        strings.TrimSpace(args.Name),
+		Identifier:  strings.TrimSpace(args.Identifier),
+		Description: args.Description,
+		Network:     args.Network,
+		Emoji:       args.Emoji,
+	}
+	if strings.TrimSpace(args.ProjectLead) != "" {
+		lead, err := resolver.ResolveMember(ctx, args.ProjectLead)
+		if err != nil {
+			return toolError(fmt.Sprintf("failed to resolve project lead %q: %v", args.ProjectLead, err)), nil
+		}
+		params.ProjectLead = lead.ID
+	}
+
+	created, err := client.CreateProject(ctx, params)
+	if err != nil {
+		return toolError(fmt.Sprintf("failed to create project: %v", err)), nil
+	}
+
+	// Read-after-write verification: the resolver re-fetches on cache miss, so
+	// resolving the new identifier proves the project is visible to subsequent
+	// tools rather than trusting the create response alone.
+	verified, err := resolver.ResolveProject(ctx, created.Identifier)
+	if err != nil {
+		return toolError(fmt.Sprintf("project %q created (id %s) but failed post-create verification: %v", created.Name, created.ID, err)), nil
+	}
+	if verified.ID != created.ID {
+		return toolError(fmt.Sprintf("project created (id %s) but verification resolved a different project (id %s)", created.ID, verified.ID)), nil
+	}
+
+	return toolText(fmt.Sprintf(
+		"Project %q (identifier: %q, id: %q) created and verified. The caller is automatically a project admin and Plane created the default states; use provision_standard_labels to add the standard label taxonomy and add_project_members to grant access.",
+		created.Name, created.Identifier, created.ID,
+	)), nil
+}
+
+// listProjectMembers implements the list_project_members tool logic.
+func listProjectMembers(ctx context.Context, args ListProjectMembersArgs, client planeClient, resolver planeResolver) (*mcp.CallToolResult, error) {
+	proj, err := resolver.ResolveProject(ctx, args.Project)
+	if err != nil {
+		return toolError(fmt.Sprintf("failed to resolve project %q: %v", args.Project, err)), nil
+	}
+
+	members, err := client.ListProjectMembers(ctx, proj.ID)
+	if err != nil {
+		return toolError(fmt.Sprintf("failed to list project members: %v", err)), nil
+	}
+
+	if len(members) == 0 {
+		return toolText("No members found in this project."), nil
+	}
+
+	var b strings.Builder
+	for _, m := range members {
+		memberID := m.Member.ID
+		label, email := "", ""
+		if m.Member.Val != nil {
+			memberID = m.Member.Val.ID
+			label = memberLabel(m.Member.Val)
+			email = m.Member.Val.Email
+		} else if memberID != "" {
+			// Bare UUID: fall back to the workspace member cache for display info.
+			if resolved, rerr := resolver.ResolveMember(ctx, memberID); rerr == nil {
+				label = memberLabel(resolved)
+				email = resolved.Email
+			}
+		}
+		if label == "" {
+			label = memberID
+		}
+		fmt.Fprintf(&b, "- id: %q\n  member: %q\n  member_id: %q\n  email: %q\n  role: %s (%d)\n",
+			m.ID, label, memberID, email, plane.RoleName(m.Role), m.Role)
+	}
+
+	return toolText(b.String()), nil
+}
+
+// addProjectMembers implements the add_project_members tool logic.
+func addProjectMembers(ctx context.Context, args AddProjectMembersArgs, client planeClient, resolver planeResolver) (*mcp.CallToolResult, error) {
+	if len(args.Members) == 0 {
+		return toolError("at least one member is required"), nil
+	}
+
+	proj, err := resolver.ResolveProject(ctx, args.Project)
+	if err != nil {
+		return toolError(fmt.Sprintf("failed to resolve project %q: %v", args.Project, err)), nil
+	}
+
+	// Resolve all members and roles up front so a bad entry fails the whole
+	// request before any write is attempted.
+	type resolvedEntry struct {
+		input plane.ProjectMemberInput
+		label string
+	}
+	inputs := make([]plane.ProjectMemberInput, 0, len(args.Members))
+	resolved := make([]resolvedEntry, 0, len(args.Members))
+	for _, m := range args.Members {
+		role, err := plane.ParseProjectRole(m.Role)
+		if err != nil {
+			return toolError(fmt.Sprintf("invalid role for member %q: %v", m.Member, err)), nil
+		}
+		member, err := resolver.ResolveMember(ctx, m.Member)
+		if err != nil {
+			return toolError(fmt.Sprintf("failed to resolve member %q: %v", m.Member, err)), nil
+		}
+		input := plane.ProjectMemberInput{MemberID: member.ID, Role: role}
+		inputs = append(inputs, input)
+		resolved = append(resolved, resolvedEntry{input: input, label: memberLabel(member)})
+	}
+
+	if err := client.AddProjectMembers(ctx, proj.ID, inputs); err != nil {
+		return toolError(fmt.Sprintf("failed to add project members: %v (Plane enforces role mirroring: workspace admins can only join as project admins and workspace guests only as guests)", err)), nil
+	}
+
+	// Read-after-write verification: re-list memberships and confirm each
+	// requested member is present with the requested role.
+	memberships, err := client.ListProjectMembers(ctx, proj.ID)
+	if err != nil {
+		return toolError(fmt.Sprintf("members added but post-add verification failed: %v", err)), nil
+	}
+	byMemberID := make(map[string]plane.ProjectMember, len(memberships))
+	for _, m := range memberships {
+		id := m.Member.ID
+		if m.Member.Val != nil {
+			id = m.Member.Val.ID
+		}
+		byMemberID[id] = m
+	}
+
+	var applied, failed []string
+	for _, r := range resolved {
+		m, ok := byMemberID[r.input.MemberID]
+		if !ok || m.Role != r.input.Role {
+			failed = append(failed, fmt.Sprintf("%s (wanted %s)", r.label, plane.RoleName(r.input.Role)))
+			continue
+		}
+		applied = append(applied, fmt.Sprintf("%s as %s", r.label, plane.RoleName(r.input.Role)))
+	}
+	if len(failed) > 0 {
+		return toolError(fmt.Sprintf("some memberships did not verify: %s; applied: %s",
+			strings.Join(failed, ", "), strings.Join(applied, ", "))), nil
+	}
+
+	return toolText(fmt.Sprintf("Added %d member(s) to project %q: %s.",
+		len(applied), proj.Name, strings.Join(applied, ", "))), nil
+}
+
 // listProjectLabels implements the list_project_labels tool logic.
 func listProjectLabels(ctx context.Context, args ListLabelsArgs, client planeClient, resolver planeResolver) (*mcp.CallToolResult, error) {
 	proj, err := resolver.ResolveProject(ctx, args.Project)
@@ -3348,6 +3601,7 @@ var workerPlannerFull = []string{"worker", "planner", "full"}
 var plannerFull = []string{"planner", "full"}
 var workerPlannerFullReviewer = []string{"worker", "planner", "full", "reviewer"}
 var plannerFullReviewer = []string{"planner", "full", "reviewer"}
+var fullOnly = []string{"full"}
 
 func registerWithDeps(server *mcp.Server, client planeClient, resolver planeResolver, formatter planeFormatter, cfg *config.Config) {
 	falsePtr := false
@@ -3372,6 +3626,39 @@ func registerWithDeps(server *mcp.Server, client planeClient, resolver planeReso
 			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		}, func(ctx context.Context, req *mcp.CallToolRequest, args ListProjectsArgs) (*mcp.CallToolResult, any, error) {
 			result, err := listProjects(ctx, client)
+			return result, nil, err
+		})
+	}
+
+	if shouldRegister("create_project", fullOnly, cfg) {
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "create_project",
+			Description: "Create a new project in the workspace. Requires the API key owner to hold workspace admin or member role. Requires name (max 255 chars) and identifier (shorthand, max 12 chars, e.g. 'PB'); both must be unique per workspace and cannot contain special characters (& + , : ; $ ^ } { * = ? @ # | ' < > . ( ) % ! -). Optional description, network (0=secret, 2=public), emoji, and project_lead (resolved by name, email, or ID). The caller automatically becomes project admin and Plane creates the default states. Verified by re-resolving the project after creation.",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: &falsePtr, IdempotentHint: false, OpenWorldHint: &falseOW},
+		}, func(ctx context.Context, req *mcp.CallToolRequest, args CreateProjectArgs) (*mcp.CallToolResult, any, error) {
+			result, err := createProject(ctx, args, client, resolver)
+			return result, nil, err
+		})
+	}
+
+	if shouldRegister("list_project_members", fullOnly, cfg) {
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "list_project_members",
+			Description: "List all members of a project with their membership id, member id, email, and project role (admin/member/guest).",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &falseOW},
+		}, func(ctx context.Context, req *mcp.CallToolRequest, args ListProjectMembersArgs) (*mcp.CallToolResult, any, error) {
+			result, err := listProjectMembers(ctx, args, client, resolver)
+			return result, nil, err
+		})
+	}
+
+	if shouldRegister("add_project_members", fullOnly, cfg) {
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "add_project_members",
+			Description: "Add workspace members to a project or change their project role (upsert: existing memberships are updated, deactivated ones reactivated). Members are resolved by name, display name, email, or ID; roles are admin|member|guest (or 20|15|5). Plane enforces role mirroring: workspace admins can only join as project admins and workspace guests only as guests. Requires project admin. Notifies added members by email via Plane — re-running re-sends those emails, so retries are not side-effect free. Verified by re-listing memberships after the write.",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: &falsePtr, IdempotentHint: false, OpenWorldHint: &falseOW},
+		}, func(ctx context.Context, req *mcp.CallToolRequest, args AddProjectMembersArgs) (*mcp.CallToolResult, any, error) {
+			result, err := addProjectMembers(ctx, args, client, resolver)
 			return result, nil, err
 		})
 	}
