@@ -27,6 +27,7 @@ A Go-native [Model Context Protocol](https://modelcontextprotocol.io) (MCP) serv
 - **Stdio transport (default)** — communicates over standard I/O to plug into Claude Desktop, Claude Code, or any MCP client.
 - **Streamable HTTP transport (optional)** — run `plane-mcp` as a persistent network service (e.g. behind a gateway) by setting `--port`/`PORT`. Requires `MCP_CALLER_SECRET`; callers authenticate via `Authorization: Bearer <secret>` or `X-Caller-Secret`.
 - **Tool scoping profiles** — restrict the exposed tool surface via `PLANE_MCP_PROFILE=worker|planner|reviewer|full`, or pin an exact allowlist with `PLANE_MCP_TOOLS`. Keeps worker agents away from destructive/planning tools and limits reviewers to read + comment-back.
+- **Project administration (full profile)** — create projects, list project members, and add members with roles, all verified read-after-write, so agents can bootstrap new projects without manual Plane UI work.
 - **Token-efficient serialization** — work items are serialized to compact YAML, UUID-valued fields (states, assignees, labels) are resolved to human-readable names, description HTML is converted to Markdown, and nulls are stripped to save LLM context.
 - **Name resolution everywhere** — projects, states, labels, modules, and members can be referenced by name, identifier, email, or ID; the server resolves them to UUIDs for you.
 - **Off-network ingress** — supports Cloudflare Access service tokens via headers to reach private/self-hosted Plane deployments.
@@ -189,14 +190,14 @@ These defaults are fixed and not configurable. Rate limits imposed by an upstrea
 
 ## Tool Scoping Profiles
 
-The active profile determines which tools are exposed to the agent. `planner` and `full` currently expose the same complete tool set; `worker` and `reviewer` are deliberately restricted.
+The active profile determines which tools are exposed to the agent. `planner` exposes the complete work-item tool set; `full` additionally exposes the project administration tools; `worker` and `reviewer` are deliberately restricted.
 
 | Profile | Intended for | Surface |
 |---|---|---|
 | `worker` | Implementation agents | Read work items + report progress on their own tasks, plus Intake idea capture via `create_intake_work_item`. No cross-project listing/search, no CRUD, relations, or hierarchy tools. |
 | `reviewer` | Review agents | Read-only access plus comment-back, plus Intake idea capture via `create_intake_work_item`. Can list/inspect items and comments, but cannot create, update, or transition canonical work. |
-| `planner` | Planning agents | The full tool set, including create/update, assignees, relations, parent/child hierarchy, and cross-project moves. |
-| `full` | Unrestricted | Every tool (same surface as `planner`). |
+| `planner` | Planning agents | The complete work-item tool set, including create/update, assignees, relations, parent/child hierarchy, and cross-project moves. |
+| `full` | Unrestricted | Every tool, including project administration (`create_project`, `list_project_members`, `add_project_members`). |
 
 For finer control than a profile gives, set `PLANE_MCP_TOOLS` to an exact comma-separated list of tool names.
 
@@ -296,6 +297,23 @@ Intake triage details:
 | `set_parent` | Set a work item's parent. | | | ✅ | ✅ |
 | `clear_parent` | Remove a work item's parent reference. | | | ✅ | ✅ |
 | `move_work_item` | Move a work item to another project (copies fields; optionally deletes the original). | | | ✅ | ✅ |
+
+### Project administration
+
+Project-scoped administration tools, gated to the `full` profile. The API key's owner needs workspace **admin** or **member** role to create projects; the creator automatically becomes project admin of the new project, so no separate invite step is needed.
+
+| Tool | Description | `worker` | `reviewer` | `planner` | `full` |
+|---|---|---|:---:|:---:|:---:|
+| `create_project` | Create a project (name + unique identifier required; optional description, network `0`/`2`, emoji, project lead). Verified by re-resolving after creation. | | | | ✅ |
+| `list_project_members` | List a project's members with their membership ids, emails, and project roles. | | | | ✅ |
+| `add_project_members` | Add workspace members to a project or change their project role (upsert; roles `admin`/`member`/`guest`). Verified by re-listing after the write. | | | | ✅ |
+
+Project administration details:
+
+* **Bootstrap flow:** `create_project` → `add_project_members` → `provision_standard_labels` provisions a new project end-to-end without touching the Plane UI. The creator (the API key's owner) is automatically a project admin, and Plane bulk-creates the default states.
+* **Role mirroring:** Plane rejects project roles that conflict with a member's workspace role — workspace admins can only join as project admins, workspace guests only as guests. `add_project_members` surfaces these rejections with guidance.
+* **Verified writes:** both mutations re-read state after writing (`create_project` re-resolves the new project; `add_project_members` re-lists memberships) and fail loudly on mismatch rather than claiming success.
+* **Scope boundary:** these tools administer projects the caller creates or is project admin of. Workspace-level actions (inviting new users to the workspace, changing workspace roles) are deliberately not exposed.
 
 ## Building from Source
 

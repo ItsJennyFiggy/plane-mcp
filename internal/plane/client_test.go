@@ -1825,3 +1825,331 @@ func TestTransitionNotAppliedErrorMessage(t *testing.T) {
 		}
 	}
 }
+
+func TestClientCreateProject(t *testing.T) {
+	cfg := &config.Config{
+		PlaneAPIKey:        "test-key",
+		PlaneBaseURL:       "https://plane.example.com",
+		PlaneWorkspaceSlug: "test-workspace",
+	}
+
+	t.Run("Happy path with all fields sends full body", func(t *testing.T) {
+		// Arrange
+		client := NewClient(cfg)
+		network := 2
+		client.HTTPClient.Transport = mockTransport(func(req *http.Request) (*http.Response, error) {
+			expectedPath := "/api/v1/workspaces/test-workspace/projects/"
+			if req.URL.Path != expectedPath {
+				t.Errorf("expected path '%s', got '%s'", expectedPath, req.URL.Path)
+			}
+			if req.Method != "POST" {
+				t.Errorf("expected POST, got %s", req.Method)
+			}
+
+			var reqBody map[string]any
+			bodyBytes, _ := io.ReadAll(req.Body)
+			if err := json.Unmarshal(bodyBytes, &reqBody); err != nil {
+				t.Fatalf("failed to parse request body: %v", err)
+			}
+			if reqBody["name"] != "Practice Bench" {
+				t.Errorf("expected body name='Practice Bench', got: %v", reqBody["name"])
+			}
+			if reqBody["identifier"] != "PB" {
+				t.Errorf("expected body identifier='PB', got: %v", reqBody["identifier"])
+			}
+			if reqBody["description"] != "Bench repo" {
+				t.Errorf("expected body description='Bench repo', got: %v", reqBody["description"])
+			}
+			if reqBody["network"] != float64(2) {
+				t.Errorf("expected body network=2, got: %v", reqBody["network"])
+			}
+			if reqBody["emoji"] != "🧪" {
+				t.Errorf("expected body emoji, got: %v", reqBody["emoji"])
+			}
+			if reqBody["project_lead"] != "user-1" {
+				t.Errorf("expected body project_lead='user-1', got: %v", reqBody["project_lead"])
+			}
+
+			body := `{"id": "proj-new", "name": "Practice Bench", "identifier": "PB"}`
+			return &http.Response{
+				StatusCode: 201,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})
+
+		// Act
+		proj, err := client.CreateProject(context.Background(), CreateProjectParams{
+			Name:        "Practice Bench",
+			Identifier:  "PB",
+			Description: "Bench repo",
+			Network:     &network,
+			Emoji:       "🧪",
+			ProjectLead: "user-1",
+		})
+
+		// Assert
+		if err != nil {
+			t.Fatalf("CreateProject failed: %v", err)
+		}
+		if proj.ID != "proj-new" || proj.Name != "Practice Bench" || proj.Identifier != "PB" {
+			t.Errorf("unexpected project: %+v", proj)
+		}
+	})
+
+	t.Run("Minimal params omit optional fields from body", func(t *testing.T) {
+		// Arrange
+		client := NewClient(cfg)
+		client.HTTPClient.Transport = mockTransport(func(req *http.Request) (*http.Response, error) {
+			var reqBody map[string]any
+			bodyBytes, _ := io.ReadAll(req.Body)
+			if err := json.Unmarshal(bodyBytes, &reqBody); err != nil {
+				t.Fatalf("failed to parse request body: %v", err)
+			}
+			for _, absent := range []string{"description", "network", "emoji", "project_lead"} {
+				if _, ok := reqBody[absent]; ok {
+					t.Errorf("expected %q to be omitted from body, got: %v", absent, reqBody[absent])
+				}
+			}
+			body := `{"id": "proj-new", "name": "P", "identifier": "P"}`
+			return &http.Response{
+				StatusCode: 201,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})
+
+		// Act
+		_, err := client.CreateProject(context.Background(), CreateProjectParams{Name: "P", Identifier: "P"})
+
+		// Assert
+		if err != nil {
+			t.Fatalf("CreateProject failed: %v", err)
+		}
+	})
+
+	t.Run("Error path propagates API error", func(t *testing.T) {
+		// Arrange
+		client := NewClient(cfg)
+		client.HTTPClient.Transport = mockTransport(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 400,
+				Body:       io.NopCloser(strings.NewReader(`{"identifier": ["PROJECT_IDENTIFIER_ALREADY_EXIST"])}`)),
+			}, nil
+		})
+
+		// Act
+		_, err := client.CreateProject(context.Background(), CreateProjectParams{Name: "P", Identifier: "P"})
+
+		// Assert
+		if err == nil {
+			t.Fatal("expected error on 400, got nil")
+		}
+		if !strings.Contains(err.Error(), "400") {
+			t.Errorf("expected error message to mention 400, got: %v", err)
+		}
+	})
+}
+
+func TestClientListProjectMembers(t *testing.T) {
+	cfg := &config.Config{
+		PlaneAPIKey:        "test-key",
+		PlaneBaseURL:       "https://plane.example.com",
+		PlaneWorkspaceSlug: "test-workspace",
+	}
+
+	t.Run("Happy path parses expanded members", func(t *testing.T) {
+		// Arrange
+		client := NewClient(cfg)
+		client.HTTPClient.Transport = mockTransport(func(req *http.Request) (*http.Response, error) {
+			expectedPath := "/api/v1/workspaces/test-workspace/projects/proj-1/members/"
+			if req.URL.Path != expectedPath {
+				t.Errorf("expected path '%s', got '%s'", expectedPath, req.URL.Path)
+			}
+			if req.Method != "GET" {
+				t.Errorf("expected GET, got %s", req.Method)
+			}
+			body := `{
+				"results": [
+					{"id": "pm-1", "role": 20, "member": {"id": "u1", "display_name": "Jenny", "email": "jenny@example.com"}},
+					{"id": "pm-2", "role": 15, "member": {"id": "u2", "display_name": "Bot", "email": "bot@example.com"}}
+				],
+				"next_cursor": "",
+				"next_page_results": false
+			}`
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})
+
+		// Act
+		members, err := client.ListProjectMembers(context.Background(), "proj-1")
+
+		// Assert
+		if err != nil {
+			t.Fatalf("ListProjectMembers failed: %v", err)
+		}
+		if len(members) != 2 {
+			t.Fatalf("expected 2 members, got %d", len(members))
+		}
+		if members[0].ID != "pm-1" || members[0].Role != 20 {
+			t.Errorf("unexpected first membership: %+v", members[0])
+		}
+		if members[0].Member.Val == nil || members[0].Member.Val.Email != "jenny@example.com" {
+			t.Errorf("expected expanded member email, got: %+v", members[0].Member)
+		}
+		if members[1].Role != 15 {
+			t.Errorf("unexpected second membership role: %+v", members[1])
+		}
+	})
+
+	t.Run("Member as bare UUID string still parses", func(t *testing.T) {
+		// Arrange
+		client := NewClient(cfg)
+		client.HTTPClient.Transport = mockTransport(func(req *http.Request) (*http.Response, error) {
+			body := `[{"id": "pm-1", "role": 5, "member": "u1"}]`
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})
+
+		// Act
+		members, err := client.ListProjectMembers(context.Background(), "proj-1")
+
+		// Assert
+		if err != nil {
+			t.Fatalf("ListProjectMembers failed: %v", err)
+		}
+		if len(members) != 1 || members[0].Member.ID != "u1" || members[0].Member.Val != nil {
+			t.Errorf("expected bare member UUID, got: %+v", members)
+		}
+	})
+
+	t.Run("Error path propagates API error", func(t *testing.T) {
+		// Arrange
+		client := NewClient(cfg)
+		client.HTTPClient.Transport = mockTransport(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 403,
+				Body:       io.NopCloser(strings.NewReader("forbidden")),
+			}, nil
+		})
+
+		// Act
+		_, err := client.ListProjectMembers(context.Background(), "proj-1")
+
+		// Assert
+		if err == nil {
+			t.Fatal("expected error on 403, got nil")
+		}
+	})
+}
+
+func TestClientAddProjectMembers(t *testing.T) {
+	cfg := &config.Config{
+		PlaneAPIKey:        "test-key",
+		PlaneBaseURL:       "https://plane.example.com",
+		PlaneWorkspaceSlug: "test-workspace",
+	}
+
+	t.Run("Happy path sends members array", func(t *testing.T) {
+		// Arrange
+		client := NewClient(cfg)
+		client.HTTPClient.Transport = mockTransport(func(req *http.Request) (*http.Response, error) {
+			expectedPath := "/api/v1/workspaces/test-workspace/projects/proj-1/members/"
+			if req.URL.Path != expectedPath {
+				t.Errorf("expected path '%s', got '%s'", expectedPath, req.URL.Path)
+			}
+			if req.Method != "POST" {
+				t.Errorf("expected POST, got %s", req.Method)
+			}
+
+			var reqBody map[string]any
+			bodyBytes, _ := io.ReadAll(req.Body)
+			if err := json.Unmarshal(bodyBytes, &reqBody); err != nil {
+				t.Fatalf("failed to parse request body: %v", err)
+			}
+			members, ok := reqBody["members"].([]any)
+			if !ok || len(members) != 2 {
+				t.Fatalf("expected 2 members in body, got: %v", reqBody["members"])
+			}
+			first := members[0].(map[string]any)
+			if first["member_id"] != "u1" || first["role"] != float64(20) {
+				t.Errorf("unexpected first member entry: %v", first)
+			}
+
+			body := `[{"id": "pm-1", "role": 20, "member": "u1", "project": "proj-1"}]`
+			return &http.Response{
+				StatusCode: 201,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})
+
+		// Act
+		err := client.AddProjectMembers(context.Background(), "proj-1", []ProjectMemberInput{
+			{MemberID: "u1", Role: 20},
+			{MemberID: "u2", Role: 15},
+		})
+
+		// Assert
+		if err != nil {
+			t.Fatalf("AddProjectMembers failed: %v", err)
+		}
+	})
+
+	t.Run("Error path surfaces Plane role-mirroring message", func(t *testing.T) {
+		// Arrange
+		client := NewClient(cfg)
+		client.HTTPClient.Transport = mockTransport(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 400,
+				Body:       io.NopCloser(strings.NewReader(`{"error": "You cannot add a user with role lower than the workspace role"})`)),
+			}, nil
+		})
+
+		// Act
+		err := client.AddProjectMembers(context.Background(), "proj-1", []ProjectMemberInput{{MemberID: "u1", Role: 15}})
+
+		// Assert
+		if err == nil {
+			t.Fatal("expected error on 400, got nil")
+		}
+		if !strings.Contains(err.Error(), "role lower than the workspace role") {
+			t.Errorf("expected Plane error message to surface, got: %v", err)
+		}
+	})
+}
+
+func TestParseProjectRole(t *testing.T) {
+	valid := map[string]int{
+		"admin": 20, "ADMIN": 20, "Admin": 20,
+		"member": 15, "MEMBER": 15,
+		"guest": 5, "GUEST": 5,
+		"20": 20, "15": 15, "5": 5,
+	}
+	for input, want := range valid {
+		got, err := ParseProjectRole(input)
+		if err != nil {
+			t.Errorf("ParseProjectRole(%q) returned error: %v", input, err)
+			continue
+		}
+		if got != want {
+			t.Errorf("ParseProjectRole(%q) = %d, want %d", input, got, want)
+		}
+	}
+
+	for _, input := range []string{"", "owner", "abc", "10", "  "} {
+		if _, err := ParseProjectRole(input); err == nil {
+			t.Errorf("ParseProjectRole(%q) expected error, got nil", input)
+		}
+	}
+}
+
+func TestRoleName(t *testing.T) {
+	cases := map[int]string{20: "admin", 15: "member", 5: "guest", 99: "unknown(99)"}
+	for role, want := range cases {
+		if got := RoleName(role); got != want {
+			t.Errorf("RoleName(%d) = %q, want %q", role, got, want)
+		}
+	}
+}

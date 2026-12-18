@@ -553,6 +553,9 @@ func intPtr(n int) *int       { return &n }
 // mockClient is a test double for planeClient.
 type mockClient struct {
 	listProjectsFn            func(ctx context.Context) ([]plane.Project, error)
+	createProjectFn           func(ctx context.Context, params plane.CreateProjectParams) (*plane.Project, error)
+	listProjectMembersFn      func(ctx context.Context, projectID string) ([]plane.ProjectMember, error)
+	addProjectMembersFn       func(ctx context.Context, projectID string, members []plane.ProjectMemberInput) error
 	getWorkItemByIdentifierFn func(ctx context.Context, projectIdentifier string, sequenceID int) (*plane.WorkItem, error)
 	listIntakeWorkItemsFn     func(ctx context.Context, projectID string) ([]plane.IntakeWorkItem, error)
 	getIntakeWorkItemFn       func(ctx context.Context, projectID, issueID string) (*plane.IntakeWorkItem, error)
@@ -581,6 +584,24 @@ type mockClient struct {
 
 func (m *mockClient) ListProjects(ctx context.Context) ([]plane.Project, error) {
 	return m.listProjectsFn(ctx)
+}
+func (m *mockClient) CreateProject(ctx context.Context, params plane.CreateProjectParams) (*plane.Project, error) {
+	if m.createProjectFn == nil {
+		return nil, errors.New("createProjectFn not configured")
+	}
+	return m.createProjectFn(ctx, params)
+}
+func (m *mockClient) ListProjectMembers(ctx context.Context, projectID string) ([]plane.ProjectMember, error) {
+	if m.listProjectMembersFn == nil {
+		return nil, errors.New("listProjectMembersFn not configured")
+	}
+	return m.listProjectMembersFn(ctx, projectID)
+}
+func (m *mockClient) AddProjectMembers(ctx context.Context, projectID string, members []plane.ProjectMemberInput) error {
+	if m.addProjectMembersFn == nil {
+		return errors.New("addProjectMembersFn not configured")
+	}
+	return m.addProjectMembersFn(ctx, projectID, members)
 }
 func (m *mockClient) GetWorkItemByIdentifier(ctx context.Context, projectIdentifier string, sequenceID int) (*plane.WorkItem, error) {
 	return m.getWorkItemByIdentifierFn(ctx, projectIdentifier, sequenceID)
@@ -10209,6 +10230,777 @@ func TestValidateToolAllowlist_NoWarningWhenValidOrEmpty(t *testing.T) {
 			})
 			if called {
 				t.Errorf("did not expect warning for %s", tc.name)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Project administration tools — create_project, list_project_members,
+// add_project_members (full profile only).
+// ---------------------------------------------------------------------------
+
+// projectAdminResultText extracts the text content of a tool result or fails the test.
+func projectAdminResultText(t *testing.T, result *mcp.CallToolResult) string {
+	t.Helper()
+	if len(result.Content) == 0 {
+		t.Fatal("expected at least one content block")
+	}
+	tc, ok := result.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected *mcp.TextContent, got %T", result.Content[0])
+	}
+	return tc.Text
+}
+
+func TestMemberLabel(t *testing.T) {
+	cases := []struct {
+		name   string
+		member *plane.Member
+		want   string
+	}{
+		{name: "nil member", member: nil, want: ""},
+		{name: "display name preferred", member: &plane.Member{DisplayName: "Jenny", FirstName: "Ignore", Email: "j@example.com"}, want: "Jenny"},
+		{name: "first and last name fallback", member: &plane.Member{FirstName: "Jenny", LastName: "Figgy", Email: "j@example.com"}, want: "Jenny Figgy"},
+		{name: "email fallback", member: &plane.Member{Email: "j@example.com"}, want: "j@example.com"},
+		{name: "empty member", member: &plane.Member{}, want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := memberLabel(tc.member); got != tc.want {
+				t.Errorf("memberLabel() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCreateProject_ValidationErrors(t *testing.T) {
+	ctx := context.Background()
+	client := &mockClient{}
+	resolver := &mockResolver{}
+
+	cases := []struct {
+		name string
+		args CreateProjectArgs
+		want string
+	}{
+		{name: "missing name", args: CreateProjectArgs{Identifier: "PB"}, want: "name is required"},
+		{name: "missing identifier", args: CreateProjectArgs{Name: "Practice Bench"}, want: "identifier is required"},
+		{name: "forbidden char in name", args: CreateProjectArgs{Name: "Bench (v2)", Identifier: "PB"}, want: "forbidden characters"},
+		{name: "forbidden char in identifier", args: CreateProjectArgs{Name: "Bench", Identifier: "P.B"}, want: "forbidden characters"},
+		{name: "invalid network", args: CreateProjectArgs{Name: "Bench", Identifier: "PB", Network: intPtr(1)}, want: "invalid network"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Act
+			result, err := createProject(ctx, tc.args, client, resolver)
+
+			// Assert
+			if err != nil {
+				t.Fatalf("unexpected Go error: %v", err)
+			}
+			if !result.IsError {
+				t.Fatal("expected IsError=true")
+			}
+			if text := projectAdminResultText(t, result); !strings.Contains(text, tc.want) {
+				t.Errorf("expected error to contain %q, got %q", tc.want, text)
+			}
+		})
+	}
+}
+
+func TestCreateProject_DuplicateChecks(t *testing.T) {
+	ctx := context.Background()
+	existing := []plane.Project{{ID: "p1", Name: "Practice Bench", Identifier: "PB"}}
+
+	t.Run("duplicate identifier rejected", func(t *testing.T) {
+		// Arrange
+		client := &mockClient{
+			listProjectsFn: func(ctx context.Context) ([]plane.Project, error) { return existing, nil },
+		}
+		resolver := &mockResolver{}
+
+		// Act
+		result, err := createProject(ctx, CreateProjectArgs{Name: "Other", Identifier: "pb"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError || !strings.Contains(projectAdminResultText(t, result), "identifier") {
+			t.Errorf("expected duplicate identifier error, got: %+v", result)
+		}
+	})
+
+	t.Run("duplicate name rejected", func(t *testing.T) {
+		// Arrange
+		client := &mockClient{
+			listProjectsFn: func(ctx context.Context) ([]plane.Project, error) { return existing, nil },
+		}
+		resolver := &mockResolver{}
+
+		// Act
+		result, err := createProject(ctx, CreateProjectArgs{Name: "practice bench", Identifier: "NEW"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError || !strings.Contains(projectAdminResultText(t, result), "named") {
+			t.Errorf("expected duplicate name error, got: %+v", result)
+		}
+	})
+
+	t.Run("list failure surfaces", func(t *testing.T) {
+		// Arrange
+		client := &mockClient{
+			listProjectsFn: func(ctx context.Context) ([]plane.Project, error) { return nil, errors.New("boom") },
+		}
+		resolver := &mockResolver{}
+
+		// Act
+		result, err := createProject(ctx, CreateProjectArgs{Name: "Bench", Identifier: "PB"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError || !strings.Contains(projectAdminResultText(t, result), "boom") {
+			t.Errorf("expected list error to surface, got: %+v", result)
+		}
+	})
+}
+
+func TestCreateProject_LeadResolutionAndCreateErrors(t *testing.T) {
+	ctx := context.Background()
+	noProjects := func(ctx context.Context) ([]plane.Project, error) { return nil, nil }
+
+	t.Run("unresolvable lead rejected before create", func(t *testing.T) {
+		// Arrange
+		created := false
+		client := &mockClient{
+			listProjectsFn: noProjects,
+			createProjectFn: func(ctx context.Context, params plane.CreateProjectParams) (*plane.Project, error) {
+				created = true
+				return &plane.Project{}, nil
+			},
+		}
+		resolver := &mockResolver{
+			resolveMemberFn: func(ctx context.Context, input string) (*plane.Member, error) {
+				return nil, errors.New("member not found")
+			},
+		}
+
+		// Act
+		result, err := createProject(ctx, CreateProjectArgs{Name: "Bench", Identifier: "PB", ProjectLead: "ghost"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError {
+			t.Fatal("expected IsError=true")
+		}
+		if created {
+			t.Error("create must not be called when lead resolution fails")
+		}
+	})
+
+	t.Run("create API error surfaces", func(t *testing.T) {
+		// Arrange
+		client := &mockClient{
+			listProjectsFn: noProjects,
+			createProjectFn: func(ctx context.Context, params plane.CreateProjectParams) (*plane.Project, error) {
+				return nil, errors.New("400 bad request")
+			},
+		}
+		resolver := &mockResolver{}
+
+		// Act
+		result, err := createProject(ctx, CreateProjectArgs{Name: "Bench", Identifier: "PB"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError || !strings.Contains(projectAdminResultText(t, result), "400") {
+			t.Errorf("expected create error to surface, got: %+v", result)
+		}
+	})
+}
+
+func TestCreateProject_Verification(t *testing.T) {
+	ctx := context.Background()
+	noProjects := func(ctx context.Context) ([]plane.Project, error) { return nil, nil }
+	createdProject := &plane.Project{ID: "p-new", Name: "Bench", Identifier: "PB"}
+
+	t.Run("post-create resolve failure reported", func(t *testing.T) {
+		// Arrange
+		client := &mockClient{
+			listProjectsFn: noProjects,
+			createProjectFn: func(ctx context.Context, params plane.CreateProjectParams) (*plane.Project, error) {
+				return createdProject, nil
+			},
+		}
+		resolver := &mockResolver{
+			resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+				return nil, errors.New("project not found")
+			},
+		}
+
+		// Act
+		result, err := createProject(ctx, CreateProjectArgs{Name: "Bench", Identifier: "PB"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError || !strings.Contains(projectAdminResultText(t, result), "verification") {
+			t.Errorf("expected verification failure, got: %+v", result)
+		}
+	})
+
+	t.Run("verification resolving a different project reported", func(t *testing.T) {
+		// Arrange
+		client := &mockClient{
+			listProjectsFn: noProjects,
+			createProjectFn: func(ctx context.Context, params plane.CreateProjectParams) (*plane.Project, error) {
+				return createdProject, nil
+			},
+		}
+		resolver := &mockResolver{
+			resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+				return &plane.Project{ID: "p-other", Name: "Bench", Identifier: "PB"}, nil
+			},
+		}
+
+		// Act
+		result, err := createProject(ctx, CreateProjectArgs{Name: "Bench", Identifier: "PB"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError || !strings.Contains(projectAdminResultText(t, result), "different project") {
+			t.Errorf("expected mismatch failure, got: %+v", result)
+		}
+	})
+}
+
+func TestCreateProject_Success(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	var capturedParams plane.CreateProjectParams
+	client := &mockClient{
+		listProjectsFn: func(ctx context.Context) ([]plane.Project, error) { return nil, nil },
+		createProjectFn: func(ctx context.Context, params plane.CreateProjectParams) (*plane.Project, error) {
+			capturedParams = params
+			return &plane.Project{ID: "p-new", Name: params.Name, Identifier: params.Identifier}, nil
+		},
+	}
+	resolver := &mockResolver{
+		resolveMemberFn: func(ctx context.Context, input string) (*plane.Member, error) {
+			return &plane.Member{ID: "u-lead", DisplayName: "Jenny", Email: "jenny@example.com"}, nil
+		},
+		resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+			if input != "PB" {
+				t.Errorf("expected verification resolve by identifier PB, got %q", input)
+			}
+			return &plane.Project{ID: "p-new", Name: "Bench", Identifier: "PB"}, nil
+		},
+	}
+	network := 2
+	args := CreateProjectArgs{
+		Name:        "Bench",
+		Identifier:  "PB",
+		Description: "Bench repo",
+		Network:     &network,
+		Emoji:       "🧪",
+		ProjectLead: "jenny@example.com",
+	}
+
+	// Act
+	result, err := createProject(ctx, args, client, resolver)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("unexpected Go error: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("expected success, got error: %s", projectAdminResultText(t, result))
+	}
+	if capturedParams.ProjectLead != "u-lead" {
+		t.Errorf("expected lead resolved to UUID u-lead, got %q", capturedParams.ProjectLead)
+	}
+	if capturedParams.Network == nil || *capturedParams.Network != 2 {
+		t.Errorf("expected network 2 passed through, got %+v", capturedParams.Network)
+	}
+	text := projectAdminResultText(t, result)
+	for _, want := range []string{"Bench", "PB", "p-new"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("expected output to contain %q, got %q", want, text)
+		}
+	}
+}
+
+func TestListProjectMembers_Errors(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("resolve failure", func(t *testing.T) {
+		// Arrange
+		client := &mockClient{}
+		resolver := &mockResolver{
+			resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+				return nil, errors.New("project not found")
+			},
+		}
+
+		// Act
+		result, err := listProjectMembers(ctx, ListProjectMembersArgs{Project: "NOPE"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError {
+			t.Fatal("expected IsError=true")
+		}
+	})
+
+	t.Run("list failure", func(t *testing.T) {
+		// Arrange
+		client := &mockClient{
+			listProjectMembersFn: func(ctx context.Context, projectID string) ([]plane.ProjectMember, error) {
+				return nil, errors.New("boom")
+			},
+		}
+		resolver := &mockResolver{
+			resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+				return &plane.Project{ID: "p1", Name: "Bench", Identifier: "PB"}, nil
+			},
+		}
+
+		// Act
+		result, err := listProjectMembers(ctx, ListProjectMembersArgs{Project: "PB"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError || !strings.Contains(projectAdminResultText(t, result), "boom") {
+			t.Errorf("expected list error to surface, got: %+v", result)
+		}
+	})
+}
+
+func TestListProjectMembers_Success(t *testing.T) {
+	t.Run("empty project", func(t *testing.T) {
+		// Arrange
+		ctx := context.Background()
+		client := &mockClient{
+			listProjectMembersFn: func(ctx context.Context, projectID string) ([]plane.ProjectMember, error) {
+				return nil, nil
+			},
+		}
+		resolver := &mockResolver{
+			resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+				return &plane.Project{ID: "p1", Name: "Bench", Identifier: "PB"}, nil
+			},
+		}
+
+		// Act
+		result, err := listProjectMembers(ctx, ListProjectMembersArgs{Project: "PB"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if result.IsError {
+			t.Fatal("expected success")
+		}
+		if !strings.Contains(projectAdminResultText(t, result), "No members") {
+			t.Errorf("expected empty message, got %q", projectAdminResultText(t, result))
+		}
+	})
+
+	t.Run("expanded members render roles and emails", func(t *testing.T) {
+		// Arrange
+		ctx := context.Background()
+		client := &mockClient{
+			listProjectMembersFn: func(ctx context.Context, projectID string) ([]plane.ProjectMember, error) {
+				if projectID != "p1" {
+					t.Errorf("expected projectID p1, got %q", projectID)
+				}
+				return []plane.ProjectMember{
+					{ID: "pm-1", Role: 20, Member: plane.Expandable[plane.Member]{Val: &plane.Member{ID: "u1", DisplayName: "Jenny", Email: "jenny@example.com"}}},
+					{ID: "pm-2", Role: 15, Member: plane.Expandable[plane.Member]{Val: &plane.Member{ID: "u2", DisplayName: "Bot", Email: "bot@example.com"}}},
+				}, nil
+			},
+		}
+		resolver := &mockResolver{
+			resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+				return &plane.Project{ID: "p1", Name: "Bench", Identifier: "PB"}, nil
+			},
+		}
+
+		// Act
+		result, err := listProjectMembers(ctx, ListProjectMembersArgs{Project: "PB"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("expected success, got %s", projectAdminResultText(t, result))
+		}
+		text := projectAdminResultText(t, result)
+		for _, want := range []string{"Jenny", "jenny@example.com", "admin (20)", "Bot", "member (15)", "pm-1", "u1"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("expected output to contain %q, got %q", want, text)
+			}
+		}
+	})
+
+	t.Run("bare UUID member falls back to resolver", func(t *testing.T) {
+		// Arrange
+		ctx := context.Background()
+		client := &mockClient{
+			listProjectMembersFn: func(ctx context.Context, projectID string) ([]plane.ProjectMember, error) {
+				return []plane.ProjectMember{
+					{ID: "pm-1", Role: 5, Member: plane.Expandable[plane.Member]{ID: "u1"}},
+				}, nil
+			},
+		}
+		resolver := &mockResolver{
+			resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+				return &plane.Project{ID: "p1", Name: "Bench", Identifier: "PB"}, nil
+			},
+			resolveMemberFn: func(ctx context.Context, input string) (*plane.Member, error) {
+				if input != "u1" {
+					t.Errorf("expected fallback resolve of u1, got %q", input)
+				}
+				return &plane.Member{ID: "u1", DisplayName: "Guest User", Email: "guest@example.com"}, nil
+			},
+		}
+
+		// Act
+		result, err := listProjectMembers(ctx, ListProjectMembersArgs{Project: "PB"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("expected success, got %s", projectAdminResultText(t, result))
+		}
+		text := projectAdminResultText(t, result)
+		for _, want := range []string{"Guest User", "guest (5)"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("expected output to contain %q, got %q", want, text)
+			}
+		}
+	})
+}
+
+func TestAddProjectMembers_ValidationErrors(t *testing.T) {
+	ctx := context.Background()
+	resolver := &mockResolver{
+		resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+			return &plane.Project{ID: "p1", Name: "Bench", Identifier: "PB"}, nil
+		},
+	}
+
+	t.Run("empty members rejected", func(t *testing.T) {
+		// Arrange
+		client := &mockClient{}
+
+		// Act
+		result, err := addProjectMembers(ctx, AddProjectMembersArgs{Project: "PB"}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError || !strings.Contains(projectAdminResultText(t, result), "at least one member") {
+			t.Errorf("expected empty members error, got: %+v", result)
+		}
+	})
+
+	t.Run("invalid role rejected before any API call", func(t *testing.T) {
+		// Arrange
+		called := false
+		client := &mockClient{
+			addProjectMembersFn: func(ctx context.Context, projectID string, members []plane.ProjectMemberInput) error {
+				called = true
+				return nil
+			},
+		}
+
+		// Act
+		result, err := addProjectMembers(ctx, AddProjectMembersArgs{
+			Project: "PB",
+			Members: []AddProjectMemberInput{{Member: "jenny@example.com", Role: "owner"}},
+		}, client, resolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError || !strings.Contains(projectAdminResultText(t, result), "invalid role") {
+			t.Errorf("expected invalid role error, got: %+v", result)
+		}
+		if called {
+			t.Error("add must not be called when role parsing fails")
+		}
+	})
+
+	t.Run("unresolvable member rejected before any API call", func(t *testing.T) {
+		// Arrange
+		called := false
+		client := &mockClient{
+			addProjectMembersFn: func(ctx context.Context, projectID string, members []plane.ProjectMemberInput) error {
+				called = true
+				return nil
+			},
+		}
+		badResolver := &mockResolver{
+			resolveProjectFn: resolver.resolveProjectFn,
+			resolveMemberFn: func(ctx context.Context, input string) (*plane.Member, error) {
+				return nil, errors.New("member not found")
+			},
+		}
+
+		// Act
+		result, err := addProjectMembers(ctx, AddProjectMembersArgs{
+			Project: "PB",
+			Members: []AddProjectMemberInput{{Member: "ghost", Role: "admin"}},
+		}, client, badResolver)
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError {
+			t.Fatal("expected IsError=true")
+		}
+		if called {
+			t.Error("add must not be called when member resolution fails")
+		}
+	})
+}
+
+func TestAddProjectMembers_APIErrorSurfacesRoleMirroringGuidance(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	client := &mockClient{
+		addProjectMembersFn: func(ctx context.Context, projectID string, members []plane.ProjectMemberInput) error {
+			return errors.New("request failed with status 400: You cannot add a user with role lower than the workspace role")
+		},
+	}
+	resolver := &mockResolver{
+		resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+			return &plane.Project{ID: "p1", Name: "Bench", Identifier: "PB"}, nil
+		},
+		resolveMemberFn: func(ctx context.Context, input string) (*plane.Member, error) {
+			return &plane.Member{ID: "u1", DisplayName: "Jenny"}, nil
+		},
+	}
+
+	// Act
+	result, err := addProjectMembers(ctx, AddProjectMembersArgs{
+		Project: "PB",
+		Members: []AddProjectMemberInput{{Member: "jenny@example.com", Role: "member"}},
+	}, client, resolver)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("unexpected Go error: %v", err)
+	}
+	if !result.IsError {
+		t.Fatal("expected IsError=true")
+	}
+	text := projectAdminResultText(t, result)
+	if !strings.Contains(text, "role mirroring") {
+		t.Errorf("expected role-mirroring guidance in error, got %q", text)
+	}
+}
+
+func TestAddProjectMembers_Verification(t *testing.T) {
+	ctx := context.Background()
+	newResolver := func() *mockResolver {
+		return &mockResolver{
+			resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+				return &plane.Project{ID: "p1", Name: "Bench", Identifier: "PB"}, nil
+			},
+			resolveMemberFn: func(ctx context.Context, input string) (*plane.Member, error) {
+				return &plane.Member{ID: "u1", DisplayName: "Jenny", Email: "jenny@example.com"}, nil
+			},
+		}
+	}
+	args := AddProjectMembersArgs{
+		Project: "PB",
+		Members: []AddProjectMemberInput{{Member: "jenny@example.com", Role: "admin"}},
+	}
+
+	t.Run("verification list failure reported", func(t *testing.T) {
+		// Arrange
+		client := &mockClient{
+			addProjectMembersFn: func(ctx context.Context, projectID string, members []plane.ProjectMemberInput) error { return nil },
+			listProjectMembersFn: func(ctx context.Context, projectID string) ([]plane.ProjectMember, error) {
+				return nil, errors.New("boom")
+			},
+		}
+
+		// Act
+		result, err := addProjectMembers(ctx, args, client, newResolver())
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError || !strings.Contains(projectAdminResultText(t, result), "verification") {
+			t.Errorf("expected verification failure, got: %+v", result)
+		}
+	})
+
+	t.Run("membership not applied reported", func(t *testing.T) {
+		// Arrange
+		client := &mockClient{
+			addProjectMembersFn: func(ctx context.Context, projectID string, members []plane.ProjectMemberInput) error { return nil },
+			listProjectMembersFn: func(ctx context.Context, projectID string) ([]plane.ProjectMember, error) {
+				// Member present but with a different role than requested.
+				return []plane.ProjectMember{
+					{ID: "pm-1", Role: 15, Member: plane.Expandable[plane.Member]{Val: &plane.Member{ID: "u1"}}},
+				}, nil
+			},
+		}
+
+		// Act
+		result, err := addProjectMembers(ctx, args, client, newResolver())
+
+		// Assert
+		if err != nil {
+			t.Fatalf("unexpected Go error: %v", err)
+		}
+		if !result.IsError || !strings.Contains(projectAdminResultText(t, result), "did not verify") {
+			t.Errorf("expected mismatch failure, got: %+v", result)
+		}
+	})
+}
+
+func TestAddProjectMembers_Success(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+	var captured []plane.ProjectMemberInput
+	client := &mockClient{
+		addProjectMembersFn: func(ctx context.Context, projectID string, members []plane.ProjectMemberInput) error {
+			if projectID != "p1" {
+				t.Errorf("expected projectID p1, got %q", projectID)
+			}
+			captured = members
+			return nil
+		},
+		listProjectMembersFn: func(ctx context.Context, projectID string) ([]plane.ProjectMember, error) {
+			return []plane.ProjectMember{
+				{ID: "pm-1", Role: 20, Member: plane.Expandable[plane.Member]{Val: &plane.Member{ID: "u1", DisplayName: "Jenny"}}},
+				{ID: "pm-2", Role: 15, Member: plane.Expandable[plane.Member]{Val: &plane.Member{ID: "u2", DisplayName: "Bot"}}},
+			}, nil
+		},
+	}
+	resolver := &mockResolver{
+		resolveProjectFn: func(ctx context.Context, input string) (*plane.Project, error) {
+			return &plane.Project{ID: "p1", Name: "Bench", Identifier: "PB"}, nil
+		},
+		resolveMemberFn: func(ctx context.Context, input string) (*plane.Member, error) {
+			switch input {
+			case "jenny@example.com":
+				return &plane.Member{ID: "u1", DisplayName: "Jenny", Email: "jenny@example.com"}, nil
+			case "Bot":
+				return &plane.Member{ID: "u2", DisplayName: "Bot"}, nil
+			}
+			return nil, errors.New("member not found")
+		},
+	}
+	args := AddProjectMembersArgs{
+		Project: "PB",
+		Members: []AddProjectMemberInput{
+			{Member: "jenny@example.com", Role: "admin"},
+			{Member: "Bot", Role: "15"},
+		},
+	}
+
+	// Act
+	result, err := addProjectMembers(ctx, args, client, resolver)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("unexpected Go error: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("expected success, got %s", projectAdminResultText(t, result))
+	}
+	if len(captured) != 2 {
+		t.Fatalf("expected 2 member inputs, got %d", len(captured))
+	}
+	if captured[0].MemberID != "u1" || captured[0].Role != 20 {
+		t.Errorf("unexpected first input: %+v", captured[0])
+	}
+	if captured[1].MemberID != "u2" || captured[1].Role != 15 {
+		t.Errorf("unexpected second input: %+v", captured[1])
+	}
+	text := projectAdminResultText(t, result)
+	for _, want := range []string{"Jenny", "admin", "Bot", "member"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("expected output to contain %q, got %q", want, text)
+		}
+	}
+}
+
+// TestProjectAdminTools_FullProfileOnly verifies the three project
+// administration tools register under the full profile and are absent from
+// worker, planner, and reviewer profiles.
+func TestProjectAdminTools_FullProfileOnly(t *testing.T) {
+	adminTools := []string{"create_project", "list_project_members", "add_project_members"}
+	profiles := map[string]bool{
+		"worker":   false,
+		"reviewer": false,
+		"planner":  false,
+		"full":     true,
+	}
+	for profile, wantRegistered := range profiles {
+		t.Run(profile, func(t *testing.T) {
+			// Arrange
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
+			registerWithDeps(server, &mockClient{}, &mockResolver{}, &mockFormatter{}, &config.Config{PlaneMCPProfile: profile})
+
+			clientTransport, serverTransport := mcp.NewInMemoryTransports()
+			go func() {
+				_ = server.Run(ctx, serverTransport)
+			}()
+			client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+			session, err := client.Connect(ctx, clientTransport, nil)
+			if err != nil {
+				t.Fatalf("failed to connect: %v", err)
+			}
+			defer session.Close()
+
+			// Act
+			toolsResult, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+			if err != nil {
+				t.Fatalf("failed to list tools: %v", err)
+			}
+			registered := make(map[string]bool, len(toolsResult.Tools))
+			for _, tool := range toolsResult.Tools {
+				registered[tool.Name] = true
+			}
+
+			// Assert
+			for _, name := range adminTools {
+				if registered[name] != wantRegistered {
+					t.Errorf("profile %q: tool %s registered=%v, want %v", profile, name, registered[name], wantRegistered)
+				}
 			}
 		})
 	}

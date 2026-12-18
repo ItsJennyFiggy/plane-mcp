@@ -100,6 +100,74 @@ type Project struct {
 	Identifier string `json:"identifier"`
 }
 
+// ProjectMember model represents a workspace member's membership in a project.
+// The member field is expanded by Plane's list serializer but may arrive as a
+// bare UUID in other responses.
+type ProjectMember struct {
+	ID     string             `json:"id"`
+	Member Expandable[Member] `json:"member"`
+	Role   int                `json:"role"`
+}
+
+// Project member role values enforced by Plane in both workspace and project scopes.
+const (
+	RoleGuest  = 5
+	RoleMember = 15
+	RoleAdmin  = 20
+)
+
+// RoleName returns the stable, human-readable name of a Plane role value.
+func RoleName(role int) string {
+	switch role {
+	case RoleAdmin:
+		return "admin"
+	case RoleMember:
+		return "member"
+	case RoleGuest:
+		return "guest"
+	default:
+		return fmt.Sprintf("unknown(%d)", role)
+	}
+}
+
+// ParseProjectRole accepts a role name (admin|member|guest, case-insensitive)
+// or its Plane numeric value and returns the role integer.
+func ParseProjectRole(input string) (int, error) {
+	input = strings.ToLower(strings.TrimSpace(input))
+	switch input {
+	case "admin":
+		return RoleAdmin, nil
+	case "member":
+		return RoleMember, nil
+	case "guest":
+		return RoleGuest, nil
+	}
+	role, err := strconv.Atoi(input)
+	if err == nil && (role == RoleAdmin || role == RoleMember || role == RoleGuest) {
+		return role, nil
+	}
+	return 0, fmt.Errorf("invalid role %q: use admin, member, guest, or a Plane role value (20, 15, 5)", input)
+}
+
+// CreateProjectParams carries the fields accepted by the project creation
+// endpoint. Name and Identifier are required by Plane; the rest are omitted
+// from the request body when empty.
+type CreateProjectParams struct {
+	Name        string
+	Identifier  string
+	Description string
+	Network     *int
+	Emoji       string
+	ProjectLead string
+}
+
+// ProjectMemberInput is a single member entry for the add-project-members
+// endpoint: the workspace member's UUID and the project role to grant.
+type ProjectMemberInput struct {
+	MemberID string `json:"member_id"`
+	Role     int    `json:"role"`
+}
+
 // State model
 type State struct {
 	ID       string  `json:"id"`
@@ -678,6 +746,36 @@ func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
 	return listAllGeneric[Project](ctx, c, path, nil)
 }
 
+// CreateProject creates a new project in the workspace. Plane automatically
+// adds the API key's owner as project administrator and bulk-creates the
+// default state set; project_lead (when set to a different user) is also
+// added as project administrator.
+// Path: POST /api/v1/workspaces/{slug}/projects/
+func (c *Client) CreateProject(ctx context.Context, params CreateProjectParams) (*Project, error) {
+	path := fmt.Sprintf("/api/v1/workspaces/%s/projects/", c.WorkspaceSlug)
+	body := map[string]any{
+		"name":       params.Name,
+		"identifier": params.Identifier,
+	}
+	if params.Description != "" {
+		body["description"] = params.Description
+	}
+	if params.Network != nil {
+		body["network"] = *params.Network
+	}
+	if params.Emoji != "" {
+		body["emoji"] = params.Emoji
+	}
+	if params.ProjectLead != "" {
+		body["project_lead"] = params.ProjectLead
+	}
+	var project Project
+	if err := c.request(ctx, "POST", path, nil, body, &project); err != nil {
+		return nil, err
+	}
+	return &project, nil
+}
+
 // ListStates retrieves all states for a specific project
 func (c *Client) ListStates(ctx context.Context, projectID string) ([]State, error) {
 	path := fmt.Sprintf("/api/v1/workspaces/%s/projects/%s/states/", c.WorkspaceSlug, projectID)
@@ -700,6 +798,25 @@ func (c *Client) ListModules(ctx context.Context, projectID string) ([]Module, e
 func (c *Client) ListWorkspaceMembers(ctx context.Context) ([]Member, error) {
 	path := fmt.Sprintf("/api/v1/workspaces/%s/members/", c.WorkspaceSlug)
 	return listAllGeneric[Member](ctx, c, path, nil)
+}
+
+// ListProjectMembers retrieves all memberships for a specific project.
+// Path: GET /api/v1/workspaces/{slug}/projects/{projectID}/members/
+func (c *Client) ListProjectMembers(ctx context.Context, projectID string) ([]ProjectMember, error) {
+	path := fmt.Sprintf("/api/v1/workspaces/%s/projects/%s/members/", c.WorkspaceSlug, projectID)
+	return listAllGeneric[ProjectMember](ctx, c, path, nil)
+}
+
+// AddProjectMembers adds workspace members to a project. The endpoint upserts:
+// existing memberships have their role updated and deactivated memberships
+// reactivated. Plane enforces role mirroring against each member's workspace
+// role (e.g. workspace admins can only join as project admins) and rejects
+// violations with a 400 error.
+// Path: POST /api/v1/workspaces/{slug}/projects/{projectID}/members/
+func (c *Client) AddProjectMembers(ctx context.Context, projectID string, members []ProjectMemberInput) error {
+	path := fmt.Sprintf("/api/v1/workspaces/%s/projects/%s/members/", c.WorkspaceSlug, projectID)
+	body := map[string]any{"members": members}
+	return c.request(ctx, "POST", path, nil, body, nil)
 }
 
 // GetWorkItemByIdentifier retrieves a single work item using its project-prefixed sequence code (e.g. "PROJ-123")
