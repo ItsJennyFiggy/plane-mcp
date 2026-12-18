@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.20.0](https://github.com/ItsJennyFiggy/plane-mcp/compare/v1.19.0...v1.20.0) (2026-12-18)
+
+
+### Features
+
+* **tools:** add project administration tools (create_project, list_project_members, add_project_members) ([#89](https://github.com/ItsJennyFiggy/plane-mcp/issues/89)) ([57b0beb](https://github.com/ItsJennyFiggy/plane-mcp/commit/57b0bebf1c584321b8491ae17ca78b88240fbb07))
+
 ## [1.19.0](https://github.com/ItsJennyFiggy/plane-mcp/compare/v1.18.0...v1.19.0) (2026-12-02)
 
 
